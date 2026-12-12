@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+# large / regenerable data (rebuilt by src/data.py, src/ext_data.py, src/synth.py)
+data/
+# training logs and intermediate models (final int8 model + header are kept)
+*_log.txt
+train_log.txt
+models/*.keras
+models/history.json
+models/cv_results*.json
+models/oof_probs*.npz
