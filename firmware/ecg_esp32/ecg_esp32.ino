@@ -14,7 +14,8 @@
 #define PIN_ECG 34
 #define PIN_LOP 32
 #define PIN_LON 33
-#define STREAM  0            // 1 = also print filtered samples for the Serial Plotter
+#define STREAM 1       // 1 = also print filtered samples for the Serial Plotter
+#define DEBUG_RPEAK 1    
 
 const char* CLASS_NAME[5] = {"N", "S", "V", "F", "Q"};   // Q = others (paced / unclassifiable)
 const int BUF = 512;                         // ring buffer (power of 2)
@@ -44,7 +45,13 @@ void IRAM_ATTR onTimer() { tick = true; }
 
 // ---------- R-peak detector (derivative-energy + adaptive threshold) ----------
 float prev = 0, env = 0, thr = 0, sigmax = 0;
-const int REFRACT = 0.25 * ECG_FS;           // 250 ms
+const int REFRACT = 0.25 * ECG_FS;   // 250 ms
+#if DEBUG_RPEAK
+uint32_t totalCandidates = 0;
+uint32_t totalDetectedPeaks = 0;
+uint32_t totalClassifications = 0;
+#endif
+
 int64_t last_r = -1000000, cand_idx = -1; float cand_val = 0;
 int64_t r_hist[9]; int rr_n = 0;             // recent R positions
 float rr_hist[8]; int rrh_n = 0;
@@ -57,6 +64,13 @@ float zh[8][ECG_WIN]; int zh_n = 0, zh_i = 0;     // z-scored windows of the pre
 void classify(int64_t r, float pre_rr, float post_rr, float mean_rr) {
   static float z[ECG_WIN], tm[ECG_WIN];
   // gather + z-score the 192-sample window around R
+
+  #if DEBUG_RPEAK
+totalClassifications++;
+Serial.printf("[CLASSIFY ENTER] count=%lu | R=%lld\n",
+             (unsigned long)totalClassifications,
+             (long long)r);
+#endif
   float m = 0, v = 0;
   for (int i = 0; i < ECG_WIN; i++) m += S(r - ECG_PRE + i);
   m /= ECG_WIN;
@@ -84,14 +98,37 @@ void classify(int64_t r, float pre_rr, float post_rr, float mean_rr) {
     int q = lroundf(c / t_rr->params.scale + t_rr->params.zero_point);
     t_rr->data.int8[i] = (int8_t)constrain(q, -128, 127);
   }
-  if (interp->Invoke() != kTfLiteOk) { Serial.println("invoke failed"); return; }
+ #if DEBUG_RPEAK
+Serial.println("[INVOKE] Running model...");
+#endif
+
+if (interp->Invoke() != kTfLiteOk) {
+  Serial.println("[INVOKE FAILED]");
+  return;
+}
+
+#if DEBUG_RPEAK
+Serial.println("[INVOKE SUCCESS]");
+#endif
+
   int best = 0; float bs = -1e9, bp = 0;
   for (int c = 0; c < 5; c++) {
     float p = (t_out->data.int8[c] - t_out->params.zero_point) * t_out->params.scale;
     float sco = logf(p + 1e-7f) + CLASS_BIAS[c];          // bias-tuned decision
     if (sco > bs) { bs = sco; best = c; bp = p; }
   }
-  Serial.printf("beat HR=%d class=%s conf=%.2f\n", (int)(60.f / pre_rr), CLASS_NAME[best], bp);
+  #if DEBUG_RPEAK
+Serial.printf("[RESULT] HR=%d | CLASS=%s | CONF=%.4f | winner=%d\n",
+              (int)(60.f / pre_rr),
+              CLASS_NAME[best],
+              bp,
+              best);
+#endif
+
+Serial.printf("beat HR=%d class=%s conf=%.2f\n",
+              (int)(60.f / pre_rr),
+              CLASS_NAME[best],
+              bp);
 }
 
 void setup() {
@@ -109,6 +146,7 @@ void setup() {
   }
   t_out = interp->output(0);
   Serial.printf("model %u B, arena used %u B\n", g_model_len, (unsigned)interp->arena_used_bytes());
+Serial.println("ECG MODEL READY");
 
   timer = timerBegin(1000000);               // ESP32 core 3.x API; for core 2.x: timerBegin(0,80,true)+timerAttachInterrupt
   timerAttachInterrupt(timer, &onTimer);
@@ -133,12 +171,30 @@ void loop() {
   sigmax = max(sigmax * 0.9995f, env);
   thr = 0.25f * sigmax;
 
-  if (env > thr && (n - last_r) > REFRACT && cand_idx < 0) { cand_idx = n; }
+  if (env > thr && (n - last_r) > REFRACT && cand_idx < 0) {
+    cand_idx = n;
+
+#if DEBUG_RPEAK
+    totalCandidates++;
+    Serial.printf("[CANDIDATE] sample=%lld env=%.2f thr=%.2f\n",
+                  (long long)n, env, thr);
+#endif
+}
   if (cand_idx >= 0 && n - cand_idx >= 0.08f * ECG_FS) {     // search R (max |y|) in last 80 ms + before
     int64_t best = cand_idx - 10; float bv = -1;
     for (int64_t i = cand_idx - 12; i <= n; i++) { float a = fabsf(S(i)); if (a > bv) { bv = a; best = i; } }
     cand_idx = -1;
+
     if (best - last_r > REFRACT) {
+
+      #if DEBUG_RPEAK
+    totalDetectedPeaks++;
+    Serial.printf("[R-PEAK] index=%lld amplitude=%.2f count=%lu\n",
+                (long long)best,
+                bv,
+                (unsigned long)totalDetectedPeaks);
+#endif
+
       if (last_r > 0) {                                       // finish previous beat (post_rr now known)
         float post = (best - last_r) / (float)ECG_FS;
         pending_r = last_r;  pend_pre_rr = (last_r - prev_r) / (float)ECG_FS;
