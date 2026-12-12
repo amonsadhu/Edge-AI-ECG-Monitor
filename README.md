@@ -211,7 +211,7 @@ On-device testing demonstrated successful execution of TensorFlow Lite Micro inf
 - Reliable real-time heartbeat detection and classification require further testing.
 - OLED integration is not yet complete.
 
-## Future Scope
+## Future Scopes
 
 - Improve R-peak detection and signal filtering.
 - Improve classification performance for minority heartbeat classes.
